@@ -189,7 +189,6 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
-          import android.content.Context
           import android.content.Intent
           import android.content.pm.ServiceInfo
           import android.graphics.Bitmap
@@ -199,17 +198,22 @@ jobs:
           import android.media.ImageReader
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
+          import android.os.Build
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
           import android.speech.tts.TextToSpeech
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
           import androidx.core.app.NotificationCompat
+          import com.google.android.gms.tasks.Tasks
           import com.google.mlkit.common.model.DownloadConditions
           import com.google.mlkit.nl.translate.TranslateLanguage
           import com.google.mlkit.nl.translate.Translation
           import com.google.mlkit.nl.translate.Translator
           import com.google.mlkit.nl.translate.TranslatorOptions
           import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.Text
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
           import java.util.Locale
@@ -224,6 +228,8 @@ jobs:
                   const val EXTRA_DATA = "data"
                   private const val CHANNEL = "capture"
                   private const val NOTIF_ID = 1
+                  // Пауза, чтобы шторка уведомлений успела закрыться до снимка экрана
+                  private const val CAPTURE_DELAY_MS = 1800L
               }
 
               private val handler = Handler(Looper.getMainLooper())
@@ -232,6 +238,7 @@ jobs:
               private var reader: ImageReader? = null
               private var width = 0
               private var height = 0
+              private var lastBitmap: Bitmap? = null
 
               private var tts: TextToSpeech? = null
               private var ttsReady = false
@@ -260,7 +267,6 @@ jobs:
                   nm.createNotificationChannel(
                       NotificationChannel(CHANNEL, "Переводчик", NotificationManager.IMPORTANCE_LOW)
                   )
-                  // Сначала foreground, только потом getMediaProjection
                   startForeground(
                       NOTIF_ID, buildNotification("Откройте нужный экран и нажмите «Прочитать»"),
                       ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -270,17 +276,28 @@ jobs:
                   val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return stopSelf()
                   val mpm = getSystemService(MediaProjectionManager::class.java)
                   projection = mpm.getMediaProjection(code, data)
-                  // На Android 14+ callback нужно зарегистрировать до createVirtualDisplay
                   projection?.registerCallback(object : MediaProjection.Callback() {
                       override fun onStop() { stopSelf() }
                   }, handler)
 
-                  val dm = resources.displayMetrics
-                  width = dm.widthPixels
-                  height = dm.heightPixels
+                  // Реальный размер экрана
+                  val wm = getSystemService(WindowManager::class.java)
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      val b = wm.maximumWindowMetrics.bounds
+                      width = b.width()
+                      height = b.height()
+                  } else {
+                      val m = DisplayMetrics()
+                      @Suppress("DEPRECATION")
+                      wm.defaultDisplay.getRealMetrics(m)
+                      width = m.widthPixels
+                      height = m.heightPixels
+                  }
+                  val dpi = resources.displayMetrics.densityDpi
+
                   reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
                   display = projection?.createVirtualDisplay(
-                      "ScreenTranslator", width, height, dm.densityDpi,
+                      "ScreenTranslator", width, height, dpi,
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                       reader?.surface, null, handler
                   )
@@ -291,16 +308,18 @@ jobs:
                           ttsReady = true
                       }
                   }
-                  // Заранее скачать модель перевода (один раз, ~30 МБ)
                   translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
               }
 
               private fun readScreen() {
                   if (busy) return
-                  val image = reader?.acquireLatestImage()
-                  if (image == null) { say("Экран пока не готов, попробуйте ещё раз"); return }
                   busy = true
-                  val bmp: Bitmap
+                  say("Закройте шторку, читаю экран…")
+                  handler.postDelayed({ capture() }, CAPTURE_DELAY_MS)
+              }
+
+              private fun grabBitmap(): Bitmap? {
+                  val image = reader?.acquireLatestImage() ?: return lastBitmap
                   try {
                       val plane = image.planes[0]
                       val rowPadding = plane.rowStride - plane.pixelStride * width
@@ -308,30 +327,84 @@ jobs:
                           width + rowPadding / plane.pixelStride, height, Bitmap.Config.ARGB_8888
                       )
                       full.copyPixelsFromBuffer(plane.buffer)
-                      bmp = Bitmap.createBitmap(full, 0, 0, width, height)
+                      val bmp = Bitmap.createBitmap(full, 0, 0, width, height)
+                      lastBitmap = bmp
+                      return bmp
                   } finally {
                       image.close()
                   }
-
-                  recognizer.process(InputImage.fromBitmap(bmp, 0))
-                      .addOnSuccessListener { result ->
-                          val text = result.text.replace("\n", " ").trim()
-                          if (text.isEmpty()) { busy = false; say("Текст не найден"); return@addOnSuccessListener }
-                          translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                              .addOnSuccessListener {
-                                  translator.translate(text)
-                                      .addOnSuccessListener { ru -> busy = false; say(ru) }
-                                      .addOnFailureListener { busy = false; say("Ошибка перевода") }
-                              }
-                              .addOnFailureListener { busy = false; say("Не скачалась модель перевода, нужен интернет") }
-                      }
-                      .addOnFailureListener { busy = false; say("Ошибка распознавания") }
               }
 
-              private fun say(text: String) {
+              private fun capture() {
+                  val bmp = grabBitmap()
+                  if (bmp == null) {
+                      busy = false
+                      say("Не удалось снять экран, попробуйте ещё раз")
+                      return
+                  }
+                  recognizer.process(InputImage.fromBitmap(bmp, 0))
+                      .addOnSuccessListener { result ->
+                          val blocks = result.textBlocks
+                              .map { cleanBlock(it) }
+                              .filter { it.isNotEmpty() }
+                              .take(12)
+                          if (blocks.isEmpty()) {
+                              busy = false
+                              say("Английский текст не найден")
+                          } else {
+                              translateAll(blocks)
+                          }
+                      }
+                      .addOnFailureListener {
+                          busy = false
+                          say("Ошибка распознавания")
+                      }
+              }
+
+              // Оставляем только английские строки, мусор и русский текст выбрасываем
+              private fun cleanBlock(block: Text.TextBlock): String {
+                  return block.lines
+                      .map { it.text.trim() }
+                      .filter { isEnglish(it) }
+                      .joinToString(" ")
+              }
+
+              private fun isEnglish(s: String): Boolean {
+                  if (s.length < 4) return false
+                  val letters = s.count { it.isLetter() }
+                  if (letters < 3) return false
+                  if (s.any { it in 'А'..'я' || it == 'ё' || it == 'Ё' }) return false
+                  val latin = s.count { it in 'a'..'z' || it in 'A'..'Z' }
+                  return latin * 100 / letters >= 80
+              }
+
+              private fun translateAll(blocks: List<String>) {
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          val tasks = blocks.map { translator.translate(it) }
+                          Tasks.whenAllSuccess<String>(tasks)
+                              .addOnSuccessListener { list ->
+                                  busy = false
+                                  say(list.joinToString("\n"), blocks.joinToString("\n"))
+                              }
+                              .addOnFailureListener {
+                                  busy = false
+                                  say("Ошибка перевода")
+                              }
+                      }
+                      .addOnFailureListener {
+                          busy = false
+                          say("Не скачалась модель перевода, нужен интернет")
+                      }
+              }
+
+              private fun say(text: String, original: String? = null) {
+                  val shown = if (original == null) text else text + "\n\n— EN —\n" + original
                   getSystemService(NotificationManager::class.java)
-                      .notify(NOTIF_ID, buildNotification(text))
-                  if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ru")
+                      .notify(NOTIF_ID, buildNotification(shown))
+                  if (ttsReady && original != null || ttsReady && text.length < 60) {
+                      tts?.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "ru")
+                  }
               }
 
               private fun buildNotification(text: String): Notification {
@@ -342,7 +415,7 @@ jobs:
                   return NotificationCompat.Builder(this, CHANNEL)
                       .setSmallIcon(android.R.drawable.ic_menu_view)
                       .setContentTitle("Экранный переводчик")
-                      .setContentText(text)
+                      .setContentText(text.lineSequence().first())
                       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                       .setOngoing(true)
                       .setOnlyAlertOnce(true)
@@ -352,6 +425,7 @@ jobs:
               }
 
               override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
                   display?.release()
                   reader?.close()
                   projection?.stop()
@@ -370,4 +444,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create --repo Trubobus/Translator "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "APK ${{ github.run_number }}" --notes "Готовый APK"
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "APK ${{ github.run_number }}" --notes "Готовый APK"
