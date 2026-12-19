@@ -59,6 +59,7 @@ jobs:
                   targetSdk = 34
                   versionCode = 1
                   versionName = "1.0"
+                  ndk { abiFilters.add("arm64-v8a") }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -440,8 +441,19 @@ jobs:
       - name: Build
         run: gradle :app:assembleDebug --no-daemon
 
+      - name: Check APK
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          ls -l $APK
+          unzip -tq $APK
+          AS=$(ls -d $ANDROID_HOME/build-tools/*/ | sort -V | tail -1)apksigner
+          $AS verify --verbose $APK || echo "apksigner check failed"
+          unzip -l $APK | grep " lib/" | awk '{print $4}' | cut -d/ -f2 | sort | uniq -c
+
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "APK ${{ github.run_number }}" --notes "Готовый APK"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          MB=$(( $(stat -c%s $APK) / 1048576 ))
+          gh release create "v${{ github.run_number }}" $APK --repo "${{ github.repository }}" --title "APK ${{ github.run_number }}" --notes "Готовый APK, размер около ${MB} МБ"
