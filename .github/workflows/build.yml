@@ -53,6 +53,15 @@ jobs:
               namespace = "com.example.screentranslator"
               compileSdk = 34
 
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
+
               defaultConfig {
                   applicationId = "com.example.screentranslator"
                   minSdk = 26
@@ -196,6 +205,7 @@ jobs:
           import android.graphics.PixelFormat
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
+          import android.media.Image
           import android.media.ImageReader
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
@@ -229,20 +239,23 @@ jobs:
                   const val EXTRA_DATA = "data"
                   private const val CHANNEL = "capture"
                   private const val NOTIF_ID = 1
-                  // Пауза, чтобы шторка уведомлений успела закрыться до снимка экрана
                   private const val CAPTURE_DELAY_MS = 1800L
+                  private const val WATCHDOG_MS = 40000L
               }
 
               private val handler = Handler(Looper.getMainLooper())
               private var projection: MediaProjection? = null
               private var display: VirtualDisplay? = null
               private var reader: ImageReader? = null
-              private var width = 0
-              private var height = 0
               private var lastBitmap: Bitmap? = null
 
               private var tts: TextToSpeech? = null
-              private var ttsReady = false
+              private var ttsOk = false
+              private var modelReady = false
+              private var busy = false
+              private var runId = 0
+              private var stage = ""
+
               private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
               private val translator: Translator = Translation.getClient(
                   TranslatorOptions.Builder()
@@ -250,7 +263,6 @@ jobs:
                       .setTargetLanguage(TranslateLanguage.RUSSIAN)
                       .build()
               )
-              private var busy = false
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -269,7 +281,7 @@ jobs:
                       NotificationChannel(CHANNEL, "Переводчик", NotificationManager.IMPORTANCE_LOW)
                   )
                   startForeground(
-                      NOTIF_ID, buildNotification("Откройте нужный экран и нажмите «Прочитать»"),
+                      NOTIF_ID, buildNotification("Запускаюсь…"),
                       ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                   )
 
@@ -281,54 +293,118 @@ jobs:
                       override fun onStop() { stopSelf() }
                   }, handler)
 
-                  // Реальный размер экрана
+                  var w: Int
+                  var h: Int
                   val wm = getSystemService(WindowManager::class.java)
                   if (Build.VERSION.SDK_INT >= 30) {
                       val b = wm.maximumWindowMetrics.bounds
-                      width = b.width()
-                      height = b.height()
+                      w = b.width()
+                      h = b.height()
                   } else {
                       val m = DisplayMetrics()
                       @Suppress("DEPRECATION")
                       wm.defaultDisplay.getRealMetrics(m)
-                      width = m.widthPixels
-                      height = m.heightPixels
+                      w = m.widthPixels
+                      h = m.heightPixels
                   }
                   val dpi = resources.displayMetrics.densityDpi
 
-                  reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
                   display = projection?.createVirtualDisplay(
-                      "ScreenTranslator", width, height, dpi,
+                      "ScreenTranslator", w, h, dpi,
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                       reader?.surface, null, handler
                   )
 
-                  tts = TextToSpeech(this) { status ->
-                      if (status == TextToSpeech.SUCCESS) {
-                          tts?.language = Locale("ru", "RU")
-                          ttsReady = true
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          val r = tts?.setLanguage(Locale("ru", "RU"))
+                          ttsOk = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
                       }
                   }
+                  prepareModel()
+              }
+
+              // Модель перевода хранится внутри приложения и удаляется вместе с ним
+              private fun prepareModel() {
+                  status("Скачиваю модель перевода (около 30 МБ). Нужен интернет. Подождите, пока тут не появится «Модель готова»…")
                   translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          modelReady = true
+                          status("Модель готова. Откройте нужный экран и нажмите «Прочитать»")
+                      }
+                      .addOnFailureListener { e ->
+                          status("Модель не скачалась: ${e.message}. Проверьте интернет (если Google у вас недоступен, включите VPN) и нажмите «Прочитать» ещё раз")
+                      }
               }
 
               private fun readScreen() {
-                  if (busy) return
+                  if (!modelReady) {
+                      prepareModel()
+                      return
+                  }
+                  if (busy) {
+                      status("Ещё работаю, подождите…")
+                      return
+                  }
                   busy = true
-                  say("Закройте шторку, читаю экран…")
-                  handler.postDelayed({ capture() }, CAPTURE_DELAY_MS)
+                  runId++
+                  val id = runId
+                  stage = "ожидание снимка"
+                  status("Закройте шторку, снимаю экран через пару секунд…")
+                  handler.postDelayed({ if (runId == id) capture(id) }, CAPTURE_DELAY_MS)
+                  handler.postDelayed({
+                      if (busy && runId == id) fail("Зависло на этапе: $stage. Нажмите «Прочитать» ещё раз")
+                  }, WATCHDOG_MS)
+              }
+
+              private fun capture(id: Int) {
+                  try {
+                      stage = "снимок экрана"
+                      val bmp = grabBitmap()
+                      if (bmp == null) {
+                          fail("Не удалось снять экран. Нажмите «Прочитать» ещё раз")
+                          return
+                      }
+                      stage = "распознавание текста"
+                      status("Снимок ${bmp.width}x${bmp.height} получен, распознаю текст…")
+                      recognizer.process(InputImage.fromBitmap(bmp, 0))
+                          .addOnSuccessListener { result ->
+                              if (runId == id) {
+                                  val blocks = result.textBlocks
+                                      .map { cleanBlock(it) }
+                                      .filter { it.isNotEmpty() }
+                                      .take(12)
+                                  if (blocks.isEmpty()) {
+                                      fail("Английский текст не найден (блоков на экране: ${result.textBlocks.size})")
+                                  } else {
+                                      stage = "перевод"
+                                      status("Нашёл: " + blocks.joinToString(" ").take(200) + "\n\nПеревожу…")
+                                      translateAll(blocks, id)
+                                  }
+                              }
+                          }
+                          .addOnFailureListener { e -> fail("Ошибка распознавания: ${e.message}") }
+                  } catch (e: Exception) {
+                      fail("Ошибка: ${e.javaClass.simpleName}: ${e.message}")
+                  }
+              }
+
+              private fun translateAll(blocks: List<String>, id: Int) {
+                  val tasks = blocks.map { translator.translate(it) }
+                  Tasks.whenAllSuccess<String>(tasks)
+                      .addOnSuccessListener { list ->
+                          if (runId == id) finish(list.joinToString("\n"), blocks.joinToString("\n"))
+                      }
+                      .addOnFailureListener { e ->
+                          if (runId == id) fail("Ошибка перевода: ${e.message}")
+                      }
               }
 
               private fun grabBitmap(): Bitmap? {
                   val image = reader?.acquireLatestImage() ?: return lastBitmap
                   try {
-                      val plane = image.planes[0]
-                      val rowPadding = plane.rowStride - plane.pixelStride * width
-                      val full = Bitmap.createBitmap(
-                          width + rowPadding / plane.pixelStride, height, Bitmap.Config.ARGB_8888
-                      )
-                      full.copyPixelsFromBuffer(plane.buffer)
-                      val bmp = Bitmap.createBitmap(full, 0, 0, width, height)
+                      val bmp = imageToBitmap(image)
                       lastBitmap = bmp
                       return bmp
                   } finally {
@@ -336,33 +412,33 @@ jobs:
                   }
               }
 
-              private fun capture() {
-                  val bmp = grabBitmap()
-                  if (bmp == null) {
-                      busy = false
-                      say("Не удалось снять экран, попробуйте ещё раз")
-                      return
+              // Копируем построчно: так не бывает ошибки «Buffer not large enough»
+              private fun imageToBitmap(image: Image): Bitmap {
+                  val plane = image.planes[0]
+                  val buf = plane.buffer
+                  val rowStride = plane.rowStride
+                  val pixelStride = plane.pixelStride
+                  val w = image.width
+                  val h = image.height
+                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  val row = ByteArray(rowStride)
+                  val pixels = IntArray(w)
+                  for (y in 0 until h) {
+                      buf.position(y * rowStride)
+                      buf.get(row, 0, minOf(rowStride, buf.remaining()))
+                      for (x in 0 until w) {
+                          val i = x * pixelStride
+                          val r = row[i].toInt() and 0xFF
+                          val g = row[i + 1].toInt() and 0xFF
+                          val b = row[i + 2].toInt() and 0xFF
+                          pixels[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                      }
+                      bmp.setPixels(pixels, 0, w, 0, y, w, 1)
                   }
-                  recognizer.process(InputImage.fromBitmap(bmp, 0))
-                      .addOnSuccessListener { result ->
-                          val blocks = result.textBlocks
-                              .map { cleanBlock(it) }
-                              .filter { it.isNotEmpty() }
-                              .take(12)
-                          if (blocks.isEmpty()) {
-                              busy = false
-                              say("Английский текст не найден")
-                          } else {
-                              translateAll(blocks)
-                          }
-                      }
-                      .addOnFailureListener {
-                          busy = false
-                          say("Ошибка распознавания")
-                      }
+                  return bmp
               }
 
-              // Оставляем только английские строки, мусор и русский текст выбрасываем
+              // Оставляем только английские строки
               private fun cleanBlock(block: Text.TextBlock): String {
                   return block.lines
                       .map { it.text.trim() }
@@ -379,33 +455,27 @@ jobs:
                   return latin * 100 / letters >= 80
               }
 
-              private fun translateAll(blocks: List<String>) {
-                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                      .addOnSuccessListener {
-                          val tasks = blocks.map { translator.translate(it) }
-                          Tasks.whenAllSuccess<String>(tasks)
-                              .addOnSuccessListener { list ->
-                                  busy = false
-                                  say(list.joinToString("\n"), blocks.joinToString("\n"))
-                              }
-                              .addOnFailureListener {
-                                  busy = false
-                                  say("Ошибка перевода")
-                              }
-                      }
-                      .addOnFailureListener {
-                          busy = false
-                          say("Не скачалась модель перевода, нужен интернет")
-                      }
+              private fun status(text: String) {
+                  getSystemService(NotificationManager::class.java)
+                      .notify(NOTIF_ID, buildNotification(text))
               }
 
-              private fun say(text: String, original: String? = null) {
-                  val shown = if (original == null) text else text + "\n\n— EN —\n" + original
-                  getSystemService(NotificationManager::class.java)
-                      .notify(NOTIF_ID, buildNotification(shown))
-                  if (ttsReady && original != null || ttsReady && text.length < 60) {
-                      tts?.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "ru")
-                  }
+              private fun speak(text: String) {
+                  if (ttsOk) tts?.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "ru")
+              }
+
+              private fun finish(ru: String, en: String) {
+                  busy = false
+                  var shown = ru + "\n\n— EN —\n" + en
+                  if (!ttsOk) shown += "\n\n(Русский голос не найден: установите его в Настройки → Синтез речи)"
+                  status(shown)
+                  speak(ru)
+              }
+
+              private fun fail(msg: String) {
+                  busy = false
+                  status(msg)
+                  speak(msg)
               }
 
               private fun buildNotification(text: String): Notification {
@@ -437,6 +507,55 @@ jobs:
               }
           }
           EOF
+          base64 -d > app/debug.keystore <<'EOF'
+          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
+          EOF
 
       - name: Build
         run: gradle :app:assembleDebug --no-daemon
@@ -447,7 +566,7 @@ jobs:
           ls -l $APK
           unzip -tq $APK
           AS=$(ls -d $ANDROID_HOME/build-tools/*/ | sort -V | tail -1)apksigner
-          $AS verify --verbose $APK || echo "apksigner check failed"
+          $AS verify --verbose --print-certs $APK || echo "apksigner check failed"
           unzip -l $APK | grep " lib/" | awk '{print $4}' | cut -d/ -f2 | sort | uniq -c
 
       - name: Publish APK
