@@ -1,0 +1,373 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ScreenTranslator"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.screentranslator"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.screentranslator"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+              implementation("com.google.mlkit:translate:17.0.3")
+          }
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">Экранный переводчик</string>
+          </resources>
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/screentranslator
+          cat > app/src/main/java/com/example/screentranslator/MainActivity.kt <<'EOF'
+          package com.example.screentranslator
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : ComponentActivity() {
+
+              // Системная плашка "Начать запись или трансляцию?"
+              private val projectionLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      if (r.resultCode == RESULT_OK && r.data != null) {
+                          val svc = Intent(this, CaptureService::class.java).apply {
+                              action = CaptureService.ACTION_START
+                              putExtra(CaptureService.EXTRA_CODE, r.resultCode)
+                              putExtra(CaptureService.EXTRA_DATA, r.data)
+                          }
+                          ContextCompat.startForegroundService(this, svc)
+                          moveTaskToBack(true) // свернуться, чтобы экран с текстом был виден
+                      }
+                  }
+
+              private val notifLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { askProjection() }
+
+              private fun askProjection() {
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projectionLauncher.launch(mpm.createScreenCaptureIntent())
+              }
+
+              private fun onStartClick() {
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  else askProjection()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Нажмите кнопку, разрешите трансляцию, затем откройте нужный экран и нажмите «Прочитать» в уведомлении."
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Начать"
+                      setOnClickListener { onStartClick() }
+                  })
+                  setContentView(root)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/screentranslator
+          cat > app/src/main/java/com/example/screentranslator/CaptureService.kt <<'EOF'
+          package com.example.screentranslator
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.tts.TextToSpeech
+          import androidx.core.app.NotificationCompat
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import java.util.Locale
+
+          class CaptureService : Service() {
+
+              companion object {
+                  const val ACTION_START = "start"
+                  const val ACTION_READ = "read"
+                  const val ACTION_STOP = "stop"
+                  const val EXTRA_CODE = "code"
+                  const val EXTRA_DATA = "data"
+                  private const val CHANNEL = "capture"
+                  private const val NOTIF_ID = 1
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var width = 0
+              private var height = 0
+
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val translator: Translator = Translation.getClient(
+                  TranslatorOptions.Builder()
+                      .setSourceLanguage(TranslateLanguage.ENGLISH)
+                      .setTargetLanguage(TranslateLanguage.RUSSIAN)
+                      .build()
+              )
+              private var busy = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_START -> start(intent)
+                      ACTION_READ -> readScreen()
+                      ACTION_STOP -> stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun start(intent: Intent) {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Переводчик", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  // Сначала foreground, только потом getMediaProjection
+                  startForeground(
+                      NOTIF_ID, buildNotification("Откройте нужный экран и нажмите «Прочитать»"),
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                  )
+
+                  val code = intent.getIntExtra(EXTRA_CODE, 0)
+                  val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return stopSelf()
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projection = mpm.getMediaProjection(code, data)
+                  // На Android 14+ callback нужно зарегистрировать до createVirtualDisplay
+                  projection?.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, handler)
+
+                  val dm = resources.displayMetrics
+                  width = dm.widthPixels
+                  height = dm.heightPixels
+                  reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+                  display = projection?.createVirtualDisplay(
+                      "ScreenTranslator", width, height, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader?.surface, null, handler
+                  )
+
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts?.language = Locale("ru", "RU")
+                          ttsReady = true
+                      }
+                  }
+                  // Заранее скачать модель перевода (один раз, ~30 МБ)
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+              }
+
+              private fun readScreen() {
+                  if (busy) return
+                  val image = reader?.acquireLatestImage()
+                  if (image == null) { say("Экран пока не готов, попробуйте ещё раз"); return }
+                  busy = true
+                  val bmp: Bitmap
+                  try {
+                      val plane = image.planes[0]
+                      val rowPadding = plane.rowStride - plane.pixelStride * width
+                      val full = Bitmap.createBitmap(
+                          width + rowPadding / plane.pixelStride, height, Bitmap.Config.ARGB_8888
+                      )
+                      full.copyPixelsFromBuffer(plane.buffer)
+                      bmp = Bitmap.createBitmap(full, 0, 0, width, height)
+                  } finally {
+                      image.close()
+                  }
+
+                  recognizer.process(InputImage.fromBitmap(bmp, 0))
+                      .addOnSuccessListener { result ->
+                          val text = result.text.replace("\n", " ").trim()
+                          if (text.isEmpty()) { busy = false; say("Текст не найден"); return@addOnSuccessListener }
+                          translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                              .addOnSuccessListener {
+                                  translator.translate(text)
+                                      .addOnSuccessListener { ru -> busy = false; say(ru) }
+                                      .addOnFailureListener { busy = false; say("Ошибка перевода") }
+                              }
+                              .addOnFailureListener { busy = false; say("Не скачалась модель перевода, нужен интернет") }
+                      }
+                      .addOnFailureListener { busy = false; say("Ошибка распознавания") }
+              }
+
+              private fun say(text: String) {
+                  getSystemService(NotificationManager::class.java)
+                      .notify(NOTIF_ID, buildNotification(text))
+                  if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ru")
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  fun action(a: String, req: Int) = PendingIntent.getService(
+                      this, req, Intent(this, CaptureService::class.java).setAction(a),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  return NotificationCompat.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentTitle("Экранный переводчик")
+                      .setContentText(text)
+                      .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .addAction(0, "Прочитать", action(ACTION_READ, 1))
+                      .addAction(0, "Стоп", action(ACTION_STOP, 2))
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  display?.release()
+                  reader?.close()
+                  projection?.stop()
+                  tts?.shutdown()
+                  translator.close()
+                  recognizer.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "APK ${{ github.run_number }}" --notes "Готовый APK"
