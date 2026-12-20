@@ -267,12 +267,16 @@ jobs:
               private var busy = false
               private var runId = 0
               private var stage = ""
+              private var blocksInfo = ""
+              private val camelCase = Regex("[a-z][A-Z]")
+              private val leadingCaps = Regex("^[A-Z]{2,}[a-z]+$")
+              private val pluralCaps = Regex("^[A-Z]+s$")
               private val pool = Executors.newFixedThreadPool(4)
               private val offlineUsed = AtomicInteger(0)
 
               private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
               private val langId = LanguageIdentification.getClient(
-                  LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.5f).build()
+                  LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.7f).build()
               )
               private val translator: Translator = Translation.getClient(
                   TranslatorOptions.Builder()
@@ -385,6 +389,7 @@ jobs:
                           .addOnSuccessListener { result ->
                               if (runId == id) {
                                   val blocks = result.textBlocks
+                                      .sortedWith(compareBy<Text.TextBlock>({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
                                       .map { cleanBlock(it) }
                                       .filter { it.isNotEmpty() }
                                       .take(15)
@@ -410,6 +415,7 @@ jobs:
                       .addOnSuccessListener { codes ->
                           if (runId == id) {
                               val english = blocks.filterIndexed { i, _ -> codes[i] == "en" }
+                              blocksInfo = "английских блоков: ${english.size} из ${blocks.size}"
                               if (english.isEmpty()) {
                                   fail("Английский текст не найден. Нашёл только русский текст или мусор")
                               } else {
@@ -422,6 +428,7 @@ jobs:
                       .addOnFailureListener {
                           if (runId == id) {
                               stage = "перевод"
+                              blocksInfo = "язык не определён"
                               translateAll(blocks, id)
                           }
                       }
@@ -542,12 +549,26 @@ jobs:
                   if (letters < 3) return false
                   if (s.any { it.isLetter() && it.code > 127 }) return false
                   val latin = s.count { it in 'a'..'z' || it in 'A'..'Z' }
-                  return latin * 100 / letters >= 80
+                  if (latin * 100 / letters < 80) return false
+                  return !looksLikeGarble(s)
               }
 
-              private fun status(text: String) {
+              // Русские буквы OCR читает как похожие латинские: «IpocTO HainM TeKCT».
+              // В таких «словах» заглавные буквы стоят посреди слова.
+              private fun looksLikeGarble(s: String): Boolean {
+                  val words = s.split(Regex("\\s+"))
+                      .map { w -> w.filter { it in 'a'..'z' || it in 'A'..'Z' } }
+                      .filter { it.length >= 2 }
+                  if (words.isEmpty()) return false
+                  val bad = words.count { w ->
+                      camelCase.containsMatchIn(w) || (leadingCaps.matches(w) && !pluralCaps.matches(w))
+                  }
+                  return bad * 2 > words.size
+              }
+
+              private fun status(text: String, sub: String? = null) {
                   getSystemService(NotificationManager::class.java)
-                      .notify(NOTIF_ID, buildNotification(text))
+                      .notify(NOTIF_ID, buildNotification(text, sub))
               }
 
               private fun speak(text: String) {
@@ -556,9 +577,9 @@ jobs:
 
               private fun finish(ru: String, how: String) {
                   busy = false
-                  var shown = ru + "\n\n(перевод: " + how + ")"
+                  var shown = ru
                   if (!ttsOk) shown += "\n\n(Русский голос не найден: установите его в Настройки → Синтез речи)"
-                  status(shown)
+                  status(shown, how + ", " + blocksInfo)
                   speak(ru)
               }
 
@@ -568,12 +589,12 @@ jobs:
                   speak(msg)
               }
 
-              private fun buildNotification(text: String): Notification {
+              private fun buildNotification(text: String, sub: String? = null): Notification {
                   fun action(a: String, req: Int) = PendingIntent.getService(
                       this, req, Intent(this, CaptureService::class.java).setAction(a),
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
-                  return NotificationCompat.Builder(this, CHANNEL)
+                  val b = NotificationCompat.Builder(this, CHANNEL)
                       .setSmallIcon(android.R.drawable.ic_menu_view)
                       .setContentTitle("Экранный переводчик")
                       .setContentText(text.lineSequence().first())
@@ -582,7 +603,8 @@ jobs:
                       .setOnlyAlertOnce(true)
                       .addAction(0, "Прочитать", action(ACTION_READ, 1))
                       .addAction(0, "Стоп", action(ACTION_STOP, 2))
-                      .build()
+                  if (sub != null) b.setSubText(sub)
+                  return b.build()
               }
 
               override fun onDestroy() {
