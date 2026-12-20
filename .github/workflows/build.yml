@@ -82,6 +82,7 @@ jobs:
               implementation("androidx.activity:activity-ktx:1.9.1")
               implementation("com.google.mlkit:text-recognition:16.0.1")
               implementation("com.google.mlkit:translate:17.0.3")
+              implementation("com.google.mlkit:language-id:17.0.6")
           }
           EOF
           mkdir -p app/src/main/res/values
@@ -219,6 +220,8 @@ jobs:
           import androidx.core.app.NotificationCompat
           import com.google.android.gms.tasks.Tasks
           import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.languageid.LanguageIdentification
+          import com.google.mlkit.nl.languageid.LanguageIdentificationOptions
           import com.google.mlkit.nl.translate.TranslateLanguage
           import com.google.mlkit.nl.translate.Translation
           import com.google.mlkit.nl.translate.Translator
@@ -227,7 +230,16 @@ jobs:
           import com.google.mlkit.vision.text.Text
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import org.json.JSONArray
+          import java.io.IOException
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
           import java.util.Locale
+          import java.util.concurrent.Callable
+          import java.util.concurrent.Executors
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicInteger
 
           class CaptureService : Service() {
 
@@ -255,8 +267,13 @@ jobs:
               private var busy = false
               private var runId = 0
               private var stage = ""
+              private val pool = Executors.newFixedThreadPool(4)
+              private val offlineUsed = AtomicInteger(0)
 
               private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val langId = LanguageIdentification.getClient(
+                  LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.5f).build()
+              )
               private val translator: Translator = Translation.getClient(
                   TranslatorOptions.Builder()
                       .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -327,22 +344,18 @@ jobs:
 
               // Модель перевода хранится внутри приложения и удаляется вместе с ним
               private fun prepareModel() {
-                  status("Скачиваю модель перевода (около 30 МБ). Нужен интернет. Подождите, пока тут не появится «Модель готова»…")
+                  status("Скачиваю запасную офлайн-модель (около 30 МБ). Читать можно уже сейчас, нужен интернет…")
                   translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
                       .addOnSuccessListener {
                           modelReady = true
-                          status("Модель готова. Откройте нужный экран и нажмите «Прочитать»")
+                          if (!busy) status("Готово. Откройте нужный экран и нажмите «Прочитать»")
                       }
                       .addOnFailureListener { e ->
-                          status("Модель не скачалась: ${e.message}. Проверьте интернет (если Google у вас недоступен, включите VPN) и нажмите «Прочитать» ещё раз")
+                          if (!busy) status("Офлайн-модель не скачалась (${e.message}). Онлайн-перевод будет работать, нужен интернет. Можно нажимать «Прочитать»")
                       }
               }
 
               private fun readScreen() {
-                  if (!modelReady) {
-                      prepareModel()
-                      return
-                  }
                   if (busy) {
                       status("Ещё работаю, подождите…")
                       return
@@ -374,13 +387,12 @@ jobs:
                                   val blocks = result.textBlocks
                                       .map { cleanBlock(it) }
                                       .filter { it.isNotEmpty() }
-                                      .take(12)
+                                      .take(15)
                                   if (blocks.isEmpty()) {
                                       fail("Английский текст не найден (блоков на экране: ${result.textBlocks.size})")
                                   } else {
-                                      stage = "перевод"
-                                      status("Нашёл: " + blocks.joinToString(" ").take(200) + "\n\nПеревожу…")
-                                      translateAll(blocks, id)
+                                      stage = "определение языка"
+                                      keepEnglish(blocks, id)
                                   }
                               }
                           }
@@ -390,15 +402,93 @@ jobs:
                   }
               }
 
-              private fun translateAll(blocks: List<String>, id: Int) {
-                  val tasks = blocks.map { translator.translate(it) }
+              // Оставляем только блоки, которые ML Kit признал английскими.
+              // Русский текст, прочитанный латиницей («nporpammy»), и мусор отбрасываются.
+              private fun keepEnglish(blocks: List<String>, id: Int) {
+                  val tasks = blocks.map { langId.identifyLanguage(it) }
                   Tasks.whenAllSuccess<String>(tasks)
-                      .addOnSuccessListener { list ->
-                          if (runId == id) finish(list.joinToString("\n"), blocks.joinToString("\n"))
+                      .addOnSuccessListener { codes ->
+                          if (runId == id) {
+                              val english = blocks.filterIndexed { i, _ -> codes[i] == "en" }
+                              if (english.isEmpty()) {
+                                  fail("Английский текст не найден. Нашёл только русский текст или мусор")
+                              } else {
+                                  stage = "перевод"
+                                  status("Нашёл: " + english.joinToString(" ").take(200) + "\n\nПеревожу…")
+                                  translateAll(english, id)
+                              }
+                          }
                       }
-                      .addOnFailureListener { e ->
-                          if (runId == id) fail("Ошибка перевода: ${e.message}")
+                      .addOnFailureListener {
+                          if (runId == id) {
+                              stage = "перевод"
+                              translateAll(blocks, id)
+                          }
                       }
+              }
+
+              // Сначала онлайн-перевод Google, если не получилось, то офлайн-модель
+              private fun translateAll(blocks: List<String>, id: Int) {
+                  offlineUsed.set(0)
+                  Thread {
+                      var err: String? = null
+                      val result: List<String> = try {
+                          val futures = blocks.map { b -> pool.submit(Callable<String> { translateOne(b) }) }
+                          futures.map { it.get(30, TimeUnit.SECONDS) }
+                      } catch (e: Exception) {
+                          err = (e.cause?.message ?: e.message) ?: e.javaClass.simpleName
+                          emptyList()
+                      }
+                      val error = err
+                      val offline = offlineUsed.get()
+                      handler.post {
+                          if (runId == id) {
+                              if (error != null) {
+                                  fail("Ошибка перевода: $error")
+                              } else {
+                                  val how = when {
+                                      offline == 0 -> "Google онлайн"
+                                      offline >= blocks.size -> "офлайн (онлайн не ответил)"
+                                      else -> "частично офлайн"
+                                  }
+                                  finish(result.joinToString("\n"), how)
+                              }
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun translateOne(text: String): String {
+                  try {
+                      return translateOnline(text)
+                  } catch (e: Exception) {
+                      offlineUsed.incrementAndGet()
+                      return Tasks.await(translator.translate(text), 25, TimeUnit.SECONDS)
+                  }
+              }
+
+              private fun translateOnline(text: String): String {
+                  val q = URLEncoder.encode(text.take(1500), "UTF-8")
+                  val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&q=$q")
+                  val c = url.openConnection() as HttpURLConnection
+                  try {
+                      c.connectTimeout = 4000
+                      c.readTimeout = 7000
+                      c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                      if (c.responseCode != 200) throw IOException("HTTP " + c.responseCode)
+                      val body = c.inputStream.bufferedReader().use { it.readText() }
+                      val parts = JSONArray(body).getJSONArray(0)
+                      val sb = StringBuilder()
+                      for (i in 0 until parts.length()) {
+                          val seg = parts.optJSONArray(i) ?: continue
+                          if (!seg.isNull(0)) sb.append(seg.getString(0))
+                      }
+                      val res = sb.toString().trim()
+                      if (res.isEmpty()) throw IOException("пустой ответ")
+                      return res
+                  } finally {
+                      c.disconnect()
+                  }
               }
 
               private fun grabBitmap(): Bitmap? {
@@ -450,7 +540,7 @@ jobs:
                   if (s.length < 4) return false
                   val letters = s.count { it.isLetter() }
                   if (letters < 3) return false
-                  if (s.any { it in 'А'..'я' || it == 'ё' || it == 'Ё' }) return false
+                  if (s.any { it.isLetter() && it.code > 127 }) return false
                   val latin = s.count { it in 'a'..'z' || it in 'A'..'Z' }
                   return latin * 100 / letters >= 80
               }
@@ -464,9 +554,9 @@ jobs:
                   if (ttsOk) tts?.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "ru")
               }
 
-              private fun finish(ru: String, en: String) {
+              private fun finish(ru: String, how: String) {
                   busy = false
-                  var shown = ru + "\n\n— EN —\n" + en
+                  var shown = ru + "\n\n(перевод: " + how + ")"
                   if (!ttsOk) shown += "\n\n(Русский голос не найден: установите его в Настройки → Синтез речи)"
                   status(shown)
                   speak(ru)
@@ -503,6 +593,8 @@ jobs:
                   tts?.shutdown()
                   translator.close()
                   recognizer.close()
+                  langId.close()
+                  pool.shutdownNow()
                   super.onDestroy()
               }
           }
