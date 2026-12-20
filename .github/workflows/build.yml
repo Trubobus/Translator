@@ -100,6 +100,7 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
               <application
                   android:label="@string/app_name"
@@ -129,12 +130,15 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.media.projection.MediaProjectionManager
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.provider.Settings
           import android.view.Gravity
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.TextView
+          import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.core.content.ContextCompat
@@ -164,6 +168,18 @@ jobs:
               }
 
               private fun onStartClick() {
+                  // Для пузыря нужно разрешение «Поверх других приложений»
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(
+                          this,
+                          "Включите «Поверх других приложений» для этого приложения, потом вернитесь и нажмите «Начать»",
+                          Toast.LENGTH_LONG
+                      ).show()
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                      return
+                  }
                   if (Build.VERSION.SDK_INT >= 33 &&
                       checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                   ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -179,9 +195,13 @@ jobs:
                       setPadding(pad, pad, pad, pad)
                   }
                   root.addView(TextView(this).apply {
-                      text = "Нажмите кнопку, разрешите трансляцию, затем откройте нужный экран и нажмите «Прочитать» в уведомлении."
+                      text = "1. Нажмите «Начать» и дайте разрешения (поверх других приложений, уведомления, трансляция).\n\n" +
+                          "2. Появится синий пузырь «RU». Коснитесь его, чтобы прочитать экран.\n\n" +
+                          "3. Долгое нажатие на пузырь включает и выключает авто-чтение (пузырь станет зелёным). " +
+                          "Перетащите пузырь, чтобы переместить.\n\n" +
+                          "Те же кнопки есть в уведомлении."
                       textSize = 16f
-                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, pad)
                   })
                   root.addView(Button(this).apply {
                       text = "Начать"
@@ -203,7 +223,10 @@ jobs:
           import android.content.Intent
           import android.content.pm.ServiceInfo
           import android.graphics.Bitmap
+          import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
           import android.media.Image
@@ -214,9 +237,16 @@ jobs:
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.provider.Settings
           import android.speech.tts.TextToSpeech
           import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewConfiguration
           import android.view.WindowManager
+          import android.widget.TextView
+          import android.widget.Toast
           import androidx.core.app.NotificationCompat
           import com.google.android.gms.tasks.Tasks
           import com.google.mlkit.common.model.DownloadConditions
@@ -240,39 +270,64 @@ jobs:
           import java.util.concurrent.Executors
           import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.math.abs
 
           class CaptureService : Service() {
 
               companion object {
                   const val ACTION_START = "start"
                   const val ACTION_READ = "read"
+                  const val ACTION_AUTO = "auto"
                   const val ACTION_STOP = "stop"
                   const val EXTRA_CODE = "code"
                   const val EXTRA_DATA = "data"
                   private const val CHANNEL = "capture"
                   private const val NOTIF_ID = 1
-                  private const val CAPTURE_DELAY_MS = 1800L
+                  private const val CAPTURE_DELAY_MS = 1800L   // из шторки: ждём, пока она закроется
+                  private const val BUBBLE_DELAY_MS = 450L     // из пузыря: ждём, пока пузырь скроется
+                  private const val AUTO_INTERVAL_MS = 1500L
                   private const val WATCHDOG_MS = 40000L
               }
 
               private val handler = Handler(Looper.getMainLooper())
+              private val windowManager: WindowManager by lazy { getSystemService(WindowManager::class.java) }
               private var projection: MediaProjection? = null
               private var display: VirtualDisplay? = null
               private var reader: ImageReader? = null
               private var lastBitmap: Bitmap? = null
 
+              private val worker = Executors.newSingleThreadExecutor()
+              private val pool = Executors.newFixedThreadPool(4)
+              private val offlineUsed = AtomicInteger(0)
+
               private var tts: TextToSpeech? = null
               private var ttsOk = false
               private var modelReady = false
+
+              // состояние работы
               private var busy = false
               private var runId = 0
               private var stage = ""
               private var blocksInfo = ""
+
+              // авто-режим
+              private var autoOn = false
+              private var prevKeys: List<String>? = null
+              private var spokenKeys: List<String> = emptyList()
+              private var currentBlocks: List<String> = emptyList()
+
+              // пузырь
+              private var bubble: TextView? = null
+              private var bubbleBg: GradientDrawable? = null
+              private var bubbleColor = 0
+              private val colorIdle = Color.argb(225, 30, 136, 229)
+              private val colorAuto = Color.argb(225, 67, 160, 71)
+              private val colorBusy = Color.argb(225, 251, 140, 0)
+
               private val camelCase = Regex("[a-z][A-Z]")
               private val leadingCaps = Regex("^[A-Z]{2,}[a-z]+$")
               private val pluralCaps = Regex("^[A-Z]+s$")
-              private val pool = Executors.newFixedThreadPool(4)
-              private val offlineUsed = AtomicInteger(0)
+              private val spaces = Regex("\\s+")
 
               private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
               private val langId = LanguageIdentification.getClient(
@@ -285,16 +340,27 @@ jobs:
                       .build()
               )
 
+              private val autoTick = object : Runnable {
+                  override fun run() {
+                      if (!autoOn) return
+                      runAutoPass()
+                      handler.postDelayed(this, AUTO_INTERVAL_MS)
+                  }
+              }
+
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   when (intent?.action) {
                       ACTION_START -> start(intent)
-                      ACTION_READ -> readScreen()
+                      ACTION_READ -> readOnce(false)
+                      ACTION_AUTO -> toggleAuto()
                       ACTION_STOP -> stopSelf()
                   }
                   return START_NOT_STICKY
               }
+
+              // ---------------------------------------------------------------- запуск
 
               private fun start(intent: Intent) {
                   val nm = getSystemService(NotificationManager::class.java)
@@ -305,6 +371,7 @@ jobs:
                       NOTIF_ID, buildNotification("Запускаюсь…"),
                       ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                   )
+                  if (projection != null) return
 
                   val code = intent.getIntExtra(EXTRA_CODE, 0)
                   val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return stopSelf()
@@ -314,17 +381,16 @@ jobs:
                       override fun onStop() { stopSelf() }
                   }, handler)
 
-                  var w: Int
-                  var h: Int
-                  val wm = getSystemService(WindowManager::class.java)
+                  val w: Int
+                  val h: Int
                   if (Build.VERSION.SDK_INT >= 30) {
-                      val b = wm.maximumWindowMetrics.bounds
+                      val b = windowManager.maximumWindowMetrics.bounds
                       w = b.width()
                       h = b.height()
                   } else {
                       val m = DisplayMetrics()
                       @Suppress("DEPRECATION")
-                      wm.defaultDisplay.getRealMetrics(m)
+                      windowManager.defaultDisplay.getRealMetrics(m)
                       w = m.widthPixels
                       h = m.heightPixels
                   }
@@ -343,99 +409,413 @@ jobs:
                           ttsOk = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
                       }
                   }
+                  addBubble()
                   prepareModel()
               }
 
-              // Модель перевода хранится внутри приложения и удаляется вместе с ним
+              // Запасная офлайн-модель хранится внутри приложения
               private fun prepareModel() {
                   status("Скачиваю запасную офлайн-модель (около 30 МБ). Читать можно уже сейчас, нужен интернет…")
                   translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
                       .addOnSuccessListener {
                           modelReady = true
-                          if (!busy) status("Готово. Откройте нужный экран и нажмите «Прочитать»")
+                          if (!busy) status("Готово. Коснитесь пузыря «RU» или нажмите «Прочитать»")
                       }
                       .addOnFailureListener { e ->
-                          if (!busy) status("Офлайн-модель не скачалась (${e.message}). Онлайн-перевод будет работать, нужен интернет. Можно нажимать «Прочитать»")
+                          if (!busy) status("Офлайн-модель не скачалась (${e.message}). Онлайн-перевод будет работать, нужен интернет")
                       }
               }
 
-              private fun readScreen() {
+              // ---------------------------------------------------------------- пузырь
+
+              private fun addBubble() {
+                  if (bubble != null) return
+                  if (!Settings.canDrawOverlays(this)) {
+                      status("Нет разрешения «Поверх других приложений», пузырь не показан. Кнопки в уведомлении работают")
+                      return
+                  }
+                  try {
+                      val dm = resources.displayMetrics
+                      val size = (56 * dm.density).toInt()
+                      val bg = GradientDrawable()
+                      bg.shape = GradientDrawable.OVAL
+                      bg.setColor(colorIdle)
+                      bubbleColor = colorIdle
+                      val tv = TextView(this)
+                      tv.text = "RU"
+                      tv.textSize = 14f
+                      tv.setTextColor(Color.WHITE)
+                      tv.typeface = Typeface.DEFAULT_BOLD
+                      tv.gravity = Gravity.CENTER
+                      tv.background = bg
+                      val lp = WindowManager.LayoutParams(
+                          size, size,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      lp.gravity = Gravity.TOP or Gravity.START
+                      lp.x = dm.widthPixels - size
+                      lp.y = dm.heightPixels / 3
+                      val slop = ViewConfiguration.get(this).scaledTouchSlop
+
+                      tv.setOnTouchListener(object : View.OnTouchListener {
+                          var startX = 0f
+                          var startY = 0f
+                          var origX = 0
+                          var origY = 0
+                          var moved = false
+                          var longDone = false
+                          val longRun = Runnable {
+                              longDone = true
+                              toggleAuto()
+                          }
+
+                          override fun onTouch(v: View, e: MotionEvent): Boolean {
+                              when (e.action) {
+                                  MotionEvent.ACTION_DOWN -> {
+                                      startX = e.rawX
+                                      startY = e.rawY
+                                      origX = lp.x
+                                      origY = lp.y
+                                      moved = false
+                                      longDone = false
+                                      handler.postDelayed(longRun, 600)
+                                      return true
+                                  }
+                                  MotionEvent.ACTION_MOVE -> {
+                                      val dx = e.rawX - startX
+                                      val dy = e.rawY - startY
+                                      if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
+                                          moved = true
+                                          handler.removeCallbacks(longRun)
+                                      }
+                                      if (moved) {
+                                          lp.x = origX + dx.toInt()
+                                          lp.y = origY + dy.toInt()
+                                          windowManager.updateViewLayout(v, lp)
+                                      }
+                                      return true
+                                  }
+                                  MotionEvent.ACTION_UP -> {
+                                      handler.removeCallbacks(longRun)
+                                      if (!moved && !longDone) readOnce(true)
+                                      return true
+                                  }
+                                  MotionEvent.ACTION_CANCEL -> {
+                                      handler.removeCallbacks(longRun)
+                                      return true
+                                  }
+                              }
+                              return false
+                          }
+                      })
+
+                      windowManager.addView(tv, lp)
+                      bubble = tv
+                      bubbleBg = bg
+                  } catch (e: Exception) {
+                      status("Не удалось показать пузырь: ${e.message}")
+                  }
+              }
+
+              private fun setBubbleColor(color: Int) {
+                  if (bubbleColor == color) return
+                  bubbleColor = color
+                  bubbleBg?.setColor(color)
+              }
+
+              private fun refreshBubble() {
+                  bubble?.visibility = View.VISIBLE
+                  setBubbleColor(if (autoOn) colorAuto else colorIdle)
+              }
+
+              // ---------------------------------------------------------------- одно чтение (по кнопке)
+
+              private fun readOnce(fromBubble: Boolean) {
                   if (busy) {
-                      status("Ещё работаю, подождите…")
+                      if (autoOn) {
+                          // авто-проход как раз идёт: повторим касание через мгновение
+                          handler.postDelayed({ readOnce(fromBubble) }, 600)
+                      } else {
+                          status("Ещё работаю, подождите…")
+                      }
                       return
                   }
                   busy = true
                   runId++
                   val id = runId
                   stage = "ожидание снимка"
-                  status("Закройте шторку, снимаю экран через пару секунд…")
-                  handler.postDelayed({ if (runId == id) capture(id) }, CAPTURE_DELAY_MS)
+                  setBubbleColor(colorBusy)
+                  if (fromBubble) {
+                      bubble?.visibility = View.INVISIBLE
+                  } else {
+                      status("Закройте шторку, снимаю экран через пару секунд…")
+                  }
+                  val delay = if (fromBubble) BUBBLE_DELAY_MS else CAPTURE_DELAY_MS
+                  handler.postDelayed({ if (runId == id) manualCapture(id) }, delay)
                   handler.postDelayed({
-                      if (busy && runId == id) fail("Зависло на этапе: $stage. Нажмите «Прочитать» ещё раз")
+                      if (busy && runId == id) fail("Зависло на этапе: $stage. Попробуйте ещё раз")
                   }, WATCHDOG_MS)
               }
 
-              private fun capture(id: Int) {
-                  try {
-                      stage = "снимок экрана"
-                      val bmp = grabBitmap()
-                      if (bmp == null) {
-                          fail("Не удалось снять экран. Нажмите «Прочитать» ещё раз")
-                          return
-                      }
-                      stage = "распознавание текста"
-                      status("Снимок ${bmp.width}x${bmp.height} получен, распознаю текст…")
-                      recognizer.process(InputImage.fromBitmap(bmp, 0))
-                          .addOnSuccessListener { result ->
-                              if (runId == id) {
-                                  val blocks = result.textBlocks
-                                      .sortedWith(compareBy<Text.TextBlock>({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
-                                      .map { cleanBlock(it) }
-                                      .filter { it.isNotEmpty() }
-                                      .take(15)
-                                  if (blocks.isEmpty()) {
-                                      fail("Английский текст не найден (блоков на экране: ${result.textBlocks.size})")
-                                  } else {
-                                      stage = "определение языка"
-                                      keepEnglish(blocks, id)
+              private fun manualCapture(id: Int) {
+                  stage = "снимок экрана"
+                  worker.execute {
+                      val bmp = try { grabBitmap(true) } catch (e: Exception) { null }
+                      handler.post {
+                          if (runId == id) {
+                              bubble?.visibility = View.VISIBLE
+                              if (bmp == null) {
+                                  fail("Не удалось снять экран. Попробуйте ещё раз")
+                              } else {
+                                  stage = "распознавание текста"
+                                  status("Снимок ${bmp.width}x${bmp.height} получен, распознаю текст…")
+                                  recognize(bmp, id) { blocks, note ->
+                                      if (blocks.isEmpty()) {
+                                          fail(note)
+                                      } else {
+                                          blocksInfo = note
+                                          markSpoken(blocks)
+                                          stage = "перевод"
+                                          status("Нашёл: " + blocks.joinToString(" ").take(200) + "\n\nПеревожу…")
+                                          translateBlocks(blocks) { result, how, error ->
+                                              if (runId == id) {
+                                                  if (error != null) {
+                                                      fail("Ошибка перевода: $error")
+                                                  } else {
+                                                      finish(result.joinToString("\n"), how, true)
+                                                  }
+                                              }
+                                          }
+                                      }
                                   }
                               }
                           }
-                          .addOnFailureListener { e -> fail("Ошибка распознавания: ${e.message}") }
-                  } catch (e: Exception) {
-                      fail("Ошибка: ${e.javaClass.simpleName}: ${e.message}")
+                      }
                   }
               }
 
-              // Оставляем только блоки, которые ML Kit признал английскими.
-              // Русский текст, прочитанный латиницей («nporpammy»), и мусор отбрасываются.
-              private fun keepEnglish(blocks: List<String>, id: Int) {
+              // ---------------------------------------------------------------- авто-режим
+
+              private fun toggleAuto() {
+                  autoOn = !autoOn
+                  handler.removeCallbacks(autoTick)
+                  if (autoOn) {
+                      prevKeys = null
+                      spokenKeys = emptyList()
+                      currentBlocks = emptyList()
+                      handler.postDelayed(autoTick, 500)
+                      Toast.makeText(applicationContext, "Авто-чтение включено", Toast.LENGTH_SHORT).show()
+                      status("Авто-чтение включено. Читаю новый английский текст, когда он появляется на экране")
+                  } else {
+                      Toast.makeText(applicationContext, "Авто-чтение выключено", Toast.LENGTH_SHORT).show()
+                      status("Авто-чтение выключено. Коснитесь пузыря или нажмите «Прочитать»")
+                  }
+                  if (!busy) refreshBubble()
+              }
+
+              private fun runAutoPass() {
+                  if (busy) return
+                  busy = true
+                  runId++
+                  val id = runId
+                  stage = "авто: снимок"
+                  val first = prevKeys == null
+                  handler.postDelayed({ if (busy && runId == id) endRun() }, WATCHDOG_MS)
+                  worker.execute {
+                      val bmp = try { grabBitmap(first) } catch (e: Exception) { null }
+                      handler.post {
+                          if (runId == id) {
+                              if (!autoOn) {
+                                  endRun()
+                              } else if (bmp == null) {
+                                  onAutoBlocks(null, id)   // экран не менялся с прошлого прохода
+                              } else {
+                                  recognize(bmp, id) { blocks, note ->
+                                      if (blocks.isNotEmpty()) blocksInfo = note
+                                      onAutoBlocks(blocks, id)
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              // Читаем только то, что появилось нового, и только когда экран «успокоился»
+              private fun onAutoBlocks(blocks: List<String>?, id: Int) {
+                  if (blocks != null) currentBlocks = blocks
+                  val keys = currentBlocks.map { key(it) }
+                  val old = prevKeys
+                  prevKeys = keys
+                  val settled = old != null && sameSets(old, keys)
+                  if (!autoOn || !settled) {
+                      endRun()
+                      return
+                  }
+                  val fresh = currentBlocks.filter { b ->
+                      val k = key(b)
+                      spokenKeys.none { similar(it, k) }
+                  }
+                  if (fresh.isEmpty()) {
+                      spokenKeys = keys
+                      endRun()
+                      return
+                  }
+                  spokenKeys = keys
+                  stage = "авто: перевод"
+                  translateBlocks(fresh.take(8)) { result, how, error ->
+                      if (runId == id) {
+                          if (error != null) {
+                              endRun()
+                              status("Авто: ошибка перевода: $error")
+                          } else {
+                              finish(result.joinToString("\n"), how, false)
+                          }
+                      }
+                  }
+              }
+
+              private fun markSpoken(blocks: List<String>) {
+                  currentBlocks = blocks
+                  val keys = blocks.map { key(it) }
+                  spokenKeys = keys
+                  prevKeys = keys
+              }
+
+              private fun key(s: String): String =
+                  s.lowercase().filter { it.isLetterOrDigit() || it == ' ' }.replace(spaces, " ").trim()
+
+              private fun similar(a: String, b: String): Boolean {
+                  if (a == b) return true
+                  val sa = a.split(" ").filter { it.isNotEmpty() }.toSet()
+                  val sb = b.split(" ").filter { it.isNotEmpty() }.toSet()
+                  if (sa.isEmpty() || sb.isEmpty()) return false
+                  val inter = sa.count { it in sb }
+                  val union = sa.size + sb.size - inter
+                  return inter * 100 / union >= 80
+              }
+
+              private fun sameSets(a: List<String>, b: List<String>): Boolean =
+                  a.all { x -> b.any { similar(x, it) } } && b.all { y -> a.any { similar(y, it) } }
+
+              // ---------------------------------------------------------------- снимок и распознавание
+
+              private fun grabBitmap(allowLast: Boolean): Bitmap? {
+                  val image = reader?.acquireLatestImage() ?: return if (allowLast) lastBitmap else null
+                  try {
+                      val bmp = imageToBitmap(image)
+                      lastBitmap = bmp
+                      return bmp
+                  } finally {
+                      image.close()
+                  }
+              }
+
+              // Копируем построчно: так не бывает ошибки «Buffer not large enough»
+              private fun imageToBitmap(image: Image): Bitmap {
+                  val plane = image.planes[0]
+                  val buf = plane.buffer
+                  val rowStride = plane.rowStride
+                  val pixelStride = plane.pixelStride
+                  val w = image.width
+                  val h = image.height
+                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  val row = ByteArray(rowStride)
+                  val pixels = IntArray(w)
+                  for (y in 0 until h) {
+                      buf.position(y * rowStride)
+                      buf.get(row, 0, minOf(rowStride, buf.remaining()))
+                      for (x in 0 until w) {
+                          val i = x * pixelStride
+                          val r = row[i].toInt() and 0xFF
+                          val g = row[i + 1].toInt() and 0xFF
+                          val b = row[i + 2].toInt() and 0xFF
+                          pixels[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                      }
+                      bmp.setPixels(pixels, 0, w, 0, y, w, 1)
+                  }
+                  return bmp
+              }
+
+              // onResult: список английских блоков (пустой, если ничего нет) и пояснение
+              private fun recognize(bmp: Bitmap, id: Int, onResult: (List<String>, String) -> Unit) {
+                  recognizer.process(InputImage.fromBitmap(bmp, 0))
+                      .addOnSuccessListener { result ->
+                          if (runId == id) {
+                              val blocks = result.textBlocks
+                                  .sortedWith(compareBy<Text.TextBlock>({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
+                                  .map { cleanBlock(it) }
+                                  .filter { it.isNotEmpty() }
+                                  .take(20)
+                              if (blocks.isEmpty()) {
+                                  onResult(emptyList(), "Английский текст не найден (блоков на экране: ${result.textBlocks.size})")
+                              } else {
+                                  stage = "определение языка"
+                                  filterEnglish(blocks, id, onResult)
+                              }
+                          }
+                      }
+                      .addOnFailureListener { e ->
+                          if (runId == id) onResult(emptyList(), "Ошибка распознавания: ${e.message}")
+                      }
+              }
+
+              // Выбрасываем блоки не на английском (например, русский текст, прочитанный как мусор)
+              private fun filterEnglish(blocks: List<String>, id: Int, onResult: (List<String>, String) -> Unit) {
                   val tasks = blocks.map { langId.identifyLanguage(it) }
                   Tasks.whenAllSuccess<String>(tasks)
                       .addOnSuccessListener { codes ->
                           if (runId == id) {
                               val english = blocks.filterIndexed { i, _ -> codes[i] == "en" }
-                              blocksInfo = "английских блоков: ${english.size} из ${blocks.size}"
                               if (english.isEmpty()) {
-                                  fail("Английский текст не найден. Нашёл только русский текст или мусор")
+                                  onResult(emptyList(), "Английский текст не найден (языки блоков: ${codes.joinToString()})")
                               } else {
-                                  stage = "перевод"
-                                  status("Нашёл: " + english.joinToString(" ").take(200) + "\n\nПеревожу…")
-                                  translateAll(english, id)
+                                  onResult(english, "английских блоков: ${english.size} из ${blocks.size}")
                               }
                           }
                       }
                       .addOnFailureListener {
-                          if (runId == id) {
-                              stage = "перевод"
-                              blocksInfo = "язык не определён"
-                              translateAll(blocks, id)
-                          }
+                          if (runId == id) onResult(blocks, "язык не определён")
                       }
               }
 
+              private fun cleanBlock(block: Text.TextBlock): String {
+                  return block.lines
+                      .map { it.text.trim() }
+                      .filter { isEnglish(it) }
+                      .joinToString(" ")
+              }
+
+              private fun isEnglish(s: String): Boolean {
+                  if (s.length < 4) return false
+                  val letters = s.count { it.isLetter() }
+                  if (letters < 3) return false
+                  if (s.any { it.isLetter() && it.code > 127 }) return false
+                  val latin = s.count { it in 'a'..'z' || it in 'A'..'Z' }
+                  if (latin * 100 / letters < 80) return false
+                  return !looksLikeGarble(s)
+              }
+
+              // Русские буквы OCR читает как похожие латинские: «IpocTO HainM TeKCT».
+              // В таких «словах» заглавные буквы стоят посреди слова.
+              private fun looksLikeGarble(s: String): Boolean {
+                  val words = s.split(spaces)
+                      .map { w -> w.filter { it in 'a'..'z' || it in 'A'..'Z' } }
+                      .filter { it.length >= 2 }
+                  if (words.isEmpty()) return false
+                  val bad = words.count { w ->
+                      camelCase.containsMatchIn(w) || (leadingCaps.matches(w) && !pluralCaps.matches(w))
+                  }
+                  return bad * 2 > words.size
+              }
+
+              // ---------------------------------------------------------------- перевод
+
               // Сначала онлайн-перевод Google, если не получилось, то офлайн-модель
-              private fun translateAll(blocks: List<String>, id: Int) {
+              private fun translateBlocks(blocks: List<String>, done: (List<String>, String, String?) -> Unit) {
                   offlineUsed.set(0)
                   Thread {
                       var err: String? = null
@@ -448,20 +828,12 @@ jobs:
                       }
                       val error = err
                       val offline = offlineUsed.get()
-                      handler.post {
-                          if (runId == id) {
-                              if (error != null) {
-                                  fail("Ошибка перевода: $error")
-                              } else {
-                                  val how = when {
-                                      offline == 0 -> "Google онлайн"
-                                      offline >= blocks.size -> "офлайн (онлайн не ответил)"
-                                      else -> "частично офлайн"
-                                  }
-                                  finish(result.joinToString("\n"), how)
-                              }
-                          }
+                      val how = when {
+                          offline == 0 -> "Google онлайн"
+                          offline >= blocks.size -> "офлайн (онлайн не ответил)"
+                          else -> "частично офлайн"
                       }
+                      handler.post { done(result, how, error) }
                   }.start()
               }
 
@@ -498,95 +870,36 @@ jobs:
                   }
               }
 
-              private fun grabBitmap(): Bitmap? {
-                  val image = reader?.acquireLatestImage() ?: return lastBitmap
-                  try {
-                      val bmp = imageToBitmap(image)
-                      lastBitmap = bmp
-                      return bmp
-                  } finally {
-                      image.close()
-                  }
-              }
-
-              // Копируем построчно: так не бывает ошибки «Buffer not large enough»
-              private fun imageToBitmap(image: Image): Bitmap {
-                  val plane = image.planes[0]
-                  val buf = plane.buffer
-                  val rowStride = plane.rowStride
-                  val pixelStride = plane.pixelStride
-                  val w = image.width
-                  val h = image.height
-                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                  val row = ByteArray(rowStride)
-                  val pixels = IntArray(w)
-                  for (y in 0 until h) {
-                      buf.position(y * rowStride)
-                      buf.get(row, 0, minOf(rowStride, buf.remaining()))
-                      for (x in 0 until w) {
-                          val i = x * pixelStride
-                          val r = row[i].toInt() and 0xFF
-                          val g = row[i + 1].toInt() and 0xFF
-                          val b = row[i + 2].toInt() and 0xFF
-                          pixels[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                      }
-                      bmp.setPixels(pixels, 0, w, 0, y, w, 1)
-                  }
-                  return bmp
-              }
-
-              // Оставляем только английские строки
-              private fun cleanBlock(block: Text.TextBlock): String {
-                  return block.lines
-                      .map { it.text.trim() }
-                      .filter { isEnglish(it) }
-                      .joinToString(" ")
-              }
-
-              private fun isEnglish(s: String): Boolean {
-                  if (s.length < 4) return false
-                  val letters = s.count { it.isLetter() }
-                  if (letters < 3) return false
-                  if (s.any { it.isLetter() && it.code > 127 }) return false
-                  val latin = s.count { it in 'a'..'z' || it in 'A'..'Z' }
-                  if (latin * 100 / letters < 80) return false
-                  return !looksLikeGarble(s)
-              }
-
-              // Русские буквы OCR читает как похожие латинские: «IpocTO HainM TeKCT».
-              // В таких «словах» заглавные буквы стоят посреди слова.
-              private fun looksLikeGarble(s: String): Boolean {
-                  val words = s.split(Regex("\\s+"))
-                      .map { w -> w.filter { it in 'a'..'z' || it in 'A'..'Z' } }
-                      .filter { it.length >= 2 }
-                  if (words.isEmpty()) return false
-                  val bad = words.count { w ->
-                      camelCase.containsMatchIn(w) || (leadingCaps.matches(w) && !pluralCaps.matches(w))
-                  }
-                  return bad * 2 > words.size
-              }
+              // ---------------------------------------------------------------- вывод
 
               private fun status(text: String, sub: String? = null) {
                   getSystemService(NotificationManager::class.java)
                       .notify(NOTIF_ID, buildNotification(text, sub))
               }
 
-              private fun speak(text: String) {
-                  if (ttsOk) tts?.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "ru")
+              private fun speak(text: String, flush: Boolean) {
+                  if (!ttsOk) return
+                  val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                  tts?.speak(text.take(3500), mode, null, "ru")
               }
 
-              private fun finish(ru: String, how: String) {
+              private fun endRun() {
                   busy = false
+                  refreshBubble()
+              }
+
+              private fun finish(ru: String, how: String, flush: Boolean) {
                   var shown = ru
                   if (!ttsOk) shown += "\n\n(Русский голос не найден: установите его в Настройки → Синтез речи)"
+                  endRun()
                   status(shown, how + ", " + blocksInfo)
-                  speak(ru)
+                  speak(ru, flush)
               }
 
               private fun fail(msg: String) {
-                  busy = false
+                  endRun()
                   status(msg)
-                  speak(msg)
+                  speak(msg, true)
               }
 
               private fun buildNotification(text: String, sub: String? = null): Notification {
@@ -602,13 +915,23 @@ jobs:
                       .setOngoing(true)
                       .setOnlyAlertOnce(true)
                       .addAction(0, "Прочитать", action(ACTION_READ, 1))
-                      .addAction(0, "Стоп", action(ACTION_STOP, 2))
+                      .addAction(0, if (autoOn) "Остановить авто" else "Включить авто", action(ACTION_AUTO, 2))
+                      .addAction(0, "Стоп", action(ACTION_STOP, 3))
                   if (sub != null) b.setSubText(sub)
                   return b.build()
               }
 
               override fun onDestroy() {
+                  autoOn = false
                   handler.removeCallbacksAndMessages(null)
+                  bubble?.let {
+                      try {
+                          windowManager.removeView(it)
+                      } catch (e: Exception) {
+                          // уже убран
+                      }
+                  }
+                  bubble = null
                   display?.release()
                   reader?.close()
                   projection?.stop()
@@ -616,6 +939,7 @@ jobs:
                   translator.close()
                   recognizer.close()
                   langId.close()
+                  worker.shutdownNow()
                   pool.shutdownNow()
                   super.onDestroy()
               }
